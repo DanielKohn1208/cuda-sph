@@ -11,7 +11,8 @@
 #define h 0.25
 #define g 9.8
 #define viscocity 1
-#define rest_density = 1
+#define rest_density 1 // this is \rho_0
+#define tension_coefficient 1 // This is \sigma
 
 struct Particles {
 	float2 *velo;
@@ -67,7 +68,7 @@ void compute_force_density_field(Particles particles, float2 *force_density_fiel
 			float particle_x = particles.posn[j].x;
 			float particle_y = particles.posn[j].y;
 			float particle_velo_x = particles.velo[j].x;
-			float particle__velo_y = particles.velo[j].y;
+			float particle_velo_y = particles.velo[j].y;
 			float r = sqrt(pow(current_particle_x - particle_x, 2) + pow(current_particle_y - particle_y, 2));
 
 			// pressure term
@@ -81,8 +82,22 @@ void compute_force_density_field(Particles particles, float2 *force_density_fiel
 
 			// viscocity term
 			float laplacian_W = h > r ? 0 : 45 / (M_PI * pow(h, 6)) * (h - r);
-			force_density_field[i].x += viscocity * (particle_velo_x - current_particle_velo_y) / (density_field[j]) * laplacian_W;
-			force_density_field[i].x += viscocity * (particle_velo_x - current_particle_velo_y) / (density_field[j]) * laplacian_W;
+			force_density_field[i].x += (viscocity * (particle_velo_x - current_particle_velo_x) / (density_field[j])) * laplacian_W;
+			force_density_field[i].y += (viscocity * (particle_velo_y - current_particle_velo_y) / (density_field[j])) * laplacian_W;
+
+			// Surface Tension
+			float W_poly6_x = h > r ? 0 : -945 / (32 * M_PI * pow(h, 9)) * particle_x * pow((h*h - r*r), 2);
+			float W_poly6_y = h > r ? 0 : -945 / (32 * M_PI * pow(h, 9)) * particle_y * pow((h*h - r*r), 2);
+			
+			float W_poly_6_laplacian = -945 / (16 * M_PI * pow(h, 9)) * (h*h - r*r) * (h * h -  3 * r * r);
+
+			float n_x = W_poly6_x / density_field[j];
+			float n_y = W_poly6_y / density_field[j];
+
+			float n_norm = sqrt(n_x*n_x + n_y*n_y);
+			float kappa = - (W_poly_6_laplacian / density_field[j]) * (1 / n_norm);
+			force_density_field[i].x += tension_coefficient * kappa * n_x;
+			force_density_field[i].y += tension_coefficient * kappa * n_y;
 		}
 	}
 }
@@ -162,8 +177,7 @@ int main() {
 
 	// Do stuff
 	compute_density_field<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, density_field);
-	compute_force_field<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, force_density_field, density_field);
-
+	compute_force_density_field<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, force_density_field, density_field);
 	compute_step<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, force_density_field);
 
 	// Copy partices back to CPU 
