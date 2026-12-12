@@ -1,1 +1,3 @@
 # cuda-sph
+
+CUDA accelerated SPH simulator. More to come...

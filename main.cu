@@ -1,0 +1,184 @@
+#include <cstdlib>
+#include <cmath>
+#include <iostream>
+#include <fstream>
+
+#define NUM_PARTICLES 64
+#define PARTICLE_MASS 1
+#define dt 0.01
+#define Lx 8
+#define Ly 1
+#define h 0.25
+#define g 9.8
+#define viscocity 1
+#define rest_density = 1
+
+struct Particles {
+	float2 *velo;
+	float2 *posn;
+};
+
+__device__
+void perform_boundary_corrections(Particles particles, int i) {
+		particles.velo[i].x *= particles.posn[i].x > 0 ? 1.f : -1.f;
+		particles.posn[i].x = fmaxf(0.f, particles.posn[i].x);
+		particles.velo[i].x *= particles.posn[i].x < 1 ? 1.f : -1.f;
+		particles.posn[i].x = fminf(1.f, particles.posn[i].x);
+		particles.velo[i].y *= particles.posn[i].y > 0 ? 1.f : -1.f;
+		particles.posn[i].y = fmaxf(0.f, particles.posn[i].y);
+}
+
+__global__ 
+void compute_density_field(Particles particles, float *density_field) {
+	int i = threadIdx.x + blockDim.x * blockIdx.x;
+
+	if (i < NUM_PARTICLES) {
+		float current_particle_x = particles.posn[i].x;
+		float current_particle_y = particles.posn[i].y;
+
+		density_field[i] = 0;
+
+		for (int j = 0; j < NUM_PARTICLES; j++) {
+			float particle_x = particles.posn[j].x;
+			float particle_y = particles.posn[j].y;
+			float r_squared = pow(current_particle_x - particle_x, 2) + pow(current_particle_y - particle_y, 2);
+			density_field[i] += r_squared > h * h ? 0 : pow(h * h - r_squared, 3);
+		}
+
+		density_field[i] *= 315 / (64 * M_PI * pow(h, 9));
+	}
+}
+
+__global__ 
+void compute_force_density_field(Particles particles, float2 *force_density_field, float *density_field) {
+	int i = threadIdx.x + blockDim.x * blockIdx.x;
+
+	if (i < NUM_PARTICLES) {
+		float current_particle_x = particles.posn[i].x;
+		float current_particle_y = particles.posn[i].y;
+		float current_particle_velo_x = particles.velo[i].x;
+		float current_particle_velo_y = particles.velo[i].y;
+
+		force_density_field[i].x = 0;
+		force_density_field[i].y = 0;
+
+		float p_i = density_field[i] - 1.0;
+		for (int j = 0; j < NUM_PARTICLES; j++) {
+			float particle_x = particles.posn[j].x;
+			float particle_y = particles.posn[j].y;
+			float particle_velo_x = particles.velo[j].x;
+			float particle__velo_y = particles.velo[j].y;
+			float r = sqrt(pow(current_particle_x - particle_x, 2) + pow(current_particle_y - particle_y, 2));
+
+			// pressure term
+			float W_spiky_x = r > h ? 0 : -45 / (M_PI * pow(h, 6)) * pow((h - r), 2) * (current_particle_x - particle_x)/r;
+			float W_spiky_y = r > h ? 0 : -45 / (M_PI * pow(h, 6)) * pow((h - r), 2) * (current_particle_y - particle_y)/r;
+			float p_j = density_field[j] - 1.0;
+			float thing_in_front_of_grad_that_i_will_name_better = -(p_i + p_j) / (2 * density_field[j]);
+			
+			force_density_field[i].x += thing_in_front_of_grad_that_i_will_name_better * W_spiky_x;
+			force_density_field[i].y += thing_in_front_of_grad_that_i_will_name_better * W_spiky_y;
+
+			// viscocity term
+			float laplacian_W = h > r ? 0 : 45 / (M_PI * pow(h, 6)) * (h - r);
+			force_density_field[i].x += viscocity * (particle_velo_x - current_particle_velo_y) / (density_field[j]) * laplacian_W;
+			force_density_field[i].x += viscocity * (particle_velo_x - current_particle_velo_y) / (density_field[j]) * laplacian_W;
+		}
+	}
+}
+
+__global__
+void compute_first_step(Particles particles) {
+	// For the first step, we step forward position by 1/2, in order to get the offset required for leapfrogging
+	int i = threadIdx.x + blockDim.x * blockIdx.x;
+
+	if (i < NUM_PARTICLES) {
+		// x^{1/2} = x^{0} + 0.5 * dt * v^{0}
+		particles.posn[i].x += 0.5 * dt * particles.velo[i].x;
+		particles.posn[i].y += 0.5 * dt * particles.velo[i].y;
+
+		// If we are outside the boundary reflect!
+		perform_boundary_corrections(particles, i);
+	}
+}
+
+__global__
+void compute_step(Particles particles, float2 *fi) {
+	// For the first step, we step forward position by 1/2, in order to get the offset
+	int i = threadIdx.x + blockDim.x * blockIdx.x;
+	if (i < NUM_PARTICLES) {
+		// Include gravity
+		particles.velo[i].x += dt * (fi[i].x - g);
+		particles.velo[i].y += dt * (fi[i].y - g);
+		particles.posn[i].x += dt * particles.velo[i].x;
+		particles.posn[i].y += dt * particles.velo[i].y;
+
+		// If we are outside the boundary reflect!
+		perform_boundary_corrections(particles, i);
+	}
+}
+
+int main() {
+	std::cout << "Welcome to Daniel's 2D-SPH simulator" << std::endl;
+	int size_vector = NUM_PARTICLES * sizeof(float2);
+	int size_scalar = NUM_PARTICLES * sizeof(float);
+
+	Particles particles_cpu {
+		(float2 *) malloc(size_vector),
+		(float2 *) malloc(size_vector)
+	};
+
+	float x_posn = 0.01;
+	float y_posn = 0.01; 
+
+	// Put particles in a rectangle
+	for (int i = 0; i < NUM_PARTICLES; i++) {
+		particles_cpu.velo[i].x = 0;
+		particles_cpu.velo[i].y = 0;
+		particles_cpu.posn[i].x = x_posn;
+		particles_cpu.posn[i].y = y_posn;
+		x_posn += 0.01;
+		if ((i + 1) % 8 == 0) {
+			x_posn = 0.01;
+			y_posn += 0.01;
+		}
+	}
+
+	// Put particles on the gpu
+	Particles particles_gpu;
+	cudaMalloc(&particles_gpu.posn, size_vector);
+	cudaMalloc(&particles_gpu.velo, size_vector);
+	cudaMemcpy(particles_gpu.posn, particles_cpu.posn, size_vector, cudaMemcpyKind::cudaMemcpyHostToDevice);
+	cudaMemcpy(particles_gpu.velo, particles_cpu.velo, size_vector, cudaMemcpyKind::cudaMemcpyHostToDevice);
+
+	float2 *force_density_field;
+	float *density_field;
+
+	cudaMalloc(&force_density_field, size_vector);
+	cudaMalloc(&density_field, size_scalar);
+
+	// Compute first half step
+	compute_first_step<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu);
+
+	// Do stuff
+	compute_density_field<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, density_field);
+	compute_force_field<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, force_density_field, density_field);
+
+	compute_step<<<ceil(NUM_PARTICLES/256.0), 256>>>(particles_gpu, force_density_field);
+
+	// Copy partices back to CPU 
+	cudaMemcpy(particles_cpu.posn, particles_gpu.posn, size_vector, cudaMemcpyKind::cudaMemcpyDeviceToHost);
+	cudaMemcpy(particles_cpu.velo, particles_gpu.velo, size_vector, cudaMemcpyKind::cudaMemcpyDeviceToHost);
+
+	// Output particles position
+	std::ofstream f("data.bin", std::ios::binary);
+	f.write(reinterpret_cast<const char *>(particles_cpu.posn), NUM_PARTICLES * sizeof(float2));
+	free(particles_cpu.posn);
+	free(particles_cpu.velo);
+
+	// Free cuda memory 
+	cudaFree(&particles_gpu.velo);
+	cudaFree(&particles_gpu.posn);
+	cudaFree(&force_density_field);
+	cudaFree(&density_field);
+}
